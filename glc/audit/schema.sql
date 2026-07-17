@@ -12,7 +12,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
     tool            TEXT,
     policy_verdict  TEXT,
     params_json     TEXT,
-    result_json     TEXT
+    result_json     TEXT,
+    -- Leak 2: hash chain — each row records SHA-256 of the previous row's hash
+    -- so that any deletion or reordering is detectable.
+    prev_hash       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);

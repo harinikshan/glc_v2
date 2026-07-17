@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from jsonschema import Draft202012Validator, ValidationError
+
+from glc.security.api_key import require_api_key
 
 from glc import db
 from glc import providers as P
@@ -285,25 +287,74 @@ def _required_caps(req: ChatRequest):
     return caps
 
 
+def _is_private_ip(host: str) -> bool:
+    """Return True if host resolves to a private / loopback / link-local address."""
+    import ipaddress
+    import socket
+
+    try:
+        addrs = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for _family, _type, _proto, _canonname, sockaddr in addrs:
+        ip_str = sockaddr[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+            return True
+    return False
+
+
 async def _resolve_image_urls(messages):
     import base64
+    import logging
+    from urllib.parse import urlparse
 
     import httpx as _httpx
 
+    _log = logging.getLogger(__name__)
+
     async def _fetch_to_data_url(url: str) -> str:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise HTTPException(400, "image_url must use http or https scheme")
+        hostname = parsed.hostname or ""
+        if not hostname or _is_private_ip(hostname):
+            raise HTTPException(400, "image_url must not point to a private or internal address")
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; GLCv1/0.1; +image-resolver)",
             "Accept": "image/*,*/*;q=0.8",
         }
-        async with _httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as c:
-            try:
-                r = await c.get(url)
-                r.raise_for_status()
-            except _httpx.HTTPError as e:
-                raise HTTPException(400, f"failed to fetch image url {url!r}: {e}")
-            mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-            b64 = base64.b64encode(r.content).decode()
-            return f"data:{mt};base64,{b64}"
+        # C1: disable auto-redirect; validate each hop manually to prevent
+        # redirect chains that bypass the private-IP check above.
+        async with _httpx.AsyncClient(timeout=10, follow_redirects=False, headers=headers) as c:
+            hops = 0
+            current = url
+            while hops < 5:
+                try:
+                    r = await c.get(current)
+                except _httpx.HTTPError:
+                    raise HTTPException(400, "failed to fetch image url")
+                if r.is_redirect:
+                    location = r.headers.get("location", "")
+                    redir_parsed = urlparse(location)
+                    redir_host = redir_parsed.hostname or ""
+                    if redir_parsed.scheme not in ("http", "https") or not redir_host or _is_private_ip(redir_host):
+                        raise HTTPException(400, "image redirect target is not allowed")
+                    current = location
+                    hops += 1
+                    continue
+                if not r.is_success:
+                    raise HTTPException(400, "failed to fetch image url")
+                # C5/resource: cap image size to 10 MB
+                if len(r.content) > 10 * 1024 * 1024:
+                    raise HTTPException(413, "image exceeds 10 MB size limit")
+                mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+                b64 = base64.b64encode(r.content).decode()
+                return f"data:{mt};base64,{b64}"
+            raise HTTPException(400, "too many redirects fetching image url")
 
     out = []
     for m in messages:
@@ -344,7 +395,7 @@ def _validate_structured(text: str, schema: dict):
 # ─────────────────────────── routes ───────────────────────────
 
 
-@router.post("/v1/chat")
+@router.post("/v1/chat", dependencies=[Depends(require_api_key)])
 async def chat(req: ChatRequest, request: Request):
     state = request.app.state
     rtr = state.router
@@ -605,7 +656,10 @@ async def chat(req: ChatRequest, request: Request):
                 tag += f" → backoff {secs:.0f}s ({reason})"
             all_attempts.append({"provider": name, "reason": tag})
             if explicit_override or not getattr(e, "retryable", True):
-                raise HTTPException(502, f"{name} failed: {e}")
+                # C4: log provider details server-side, return generic error to client.
+                import logging as _logging
+                _logging.getLogger(__name__).warning("provider %s failed: %s", name, e)
+                raise HTTPException(502, "upstream provider unavailable")
             candidates = [c for c in candidates if c != name]
             continue
         except HTTPException:
@@ -630,14 +684,18 @@ async def chat(req: ChatRequest, request: Request):
             )
             all_attempts.append({"provider": name, "reason": f"exception: {str(e)[:120]}"})
             if explicit_override:
-                raise HTTPException(502, f"{name} failed: {e}")
+                import logging as _logging
+                _logging.getLogger(__name__).warning("provider %s exception: %s", name, e)
+                raise HTTPException(502, "upstream provider unavailable")
             candidates = [c for c in candidates if c != name]
             continue
 
-    raise HTTPException(503, f"all providers unavailable. attempts: {all_attempts}. last_error: {last_err}")
+    import logging as _logging
+    _logging.getLogger(__name__).warning("all providers failed, last_error=%s", last_err)
+    raise HTTPException(503, "no providers available")
 
 
-@router.post("/v1/chat/batch")
+@router.post("/v1/chat/batch", dependencies=[Depends(require_api_key)])
 async def chat_batch(req: BatchChatRequest, request: Request):
     sem = _asyncio.Semaphore(max(1, req.max_concurrency))
 
@@ -654,7 +712,7 @@ async def chat_batch(req: BatchChatRequest, request: Request):
     return {"results": results}
 
 
-@router.post("/v1/vision")
+@router.post("/v1/vision", dependencies=[Depends(require_api_key)])
 async def vision(req: VisionRequest, request: Request):
     content: list[dict[str, Any]] = [{"type": "text", "text": req.prompt}]
     content.append({"type": "image_url", "image_url": {"url": req.image}})
@@ -676,7 +734,7 @@ async def vision(req: VisionRequest, request: Request):
     return await chat(inner, request)
 
 
-@router.post("/v1/embed")
+@router.post("/v1/embed", dependencies=[Depends(require_api_key)])
 async def embed(req: EmbedRequest, request: Request):
     from glc import embedders as E
 
@@ -739,7 +797,7 @@ async def embed(req: EmbedRequest, request: Request):
     ).model_dump()
 
 
-@router.get("/v1/embedders")
+@router.get("/v1/embedders", dependencies=[Depends(require_api_key)])
 async def list_embedders(request: Request):
     from glc import embedders as E
 
@@ -755,7 +813,7 @@ async def list_embedders(request: Request):
     }
 
 
-@router.get("/v1/cost/by_agent")
+@router.get("/v1/cost/by_agent", dependencies=[Depends(require_api_key)])
 async def cost_by_agent(session: str | None = None, agent: str | None = None):
     from glc import pricing as _pricing
 
@@ -772,7 +830,7 @@ async def cost_by_agent(session: str | None = None, agent: str | None = None):
     return out
 
 
-@router.get("/v1/providers")
+@router.get("/v1/providers", dependencies=[Depends(require_api_key)])
 async def list_providers(request: Request):
     r = request.app.state.router
     return {
@@ -784,7 +842,7 @@ async def list_providers(request: Request):
     }
 
 
-@router.get("/v1/capabilities")
+@router.get("/v1/capabilities", dependencies=[Depends(require_api_key)])
 async def capabilities(request: Request):
     r = request.app.state.router
     out = {}
@@ -803,7 +861,7 @@ async def capabilities(request: Request):
     return out
 
 
-@router.get("/v1/status")
+@router.get("/v1/status", dependencies=[Depends(require_api_key)])
 async def status(request: Request):
     r = request.app.state.router
     return {
@@ -814,7 +872,7 @@ async def status(request: Request):
     }
 
 
-@router.get("/v1/routers")
+@router.get("/v1/routers", dependencies=[Depends(require_api_key)])
 async def routers(request: Request):
     rp = request.app.state.router_pool
     return {
@@ -828,6 +886,6 @@ async def routers(request: Request):
     }
 
 
-@router.get("/v1/calls")
+@router.get("/v1/calls", dependencies=[Depends(require_api_key)])
 async def calls(limit: int = 100, provider: str | None = None, status: str | None = None):
     return db.recent(limit=limit, provider=provider, status=status)

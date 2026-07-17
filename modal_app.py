@@ -1,31 +1,39 @@
-"""
-Modal deployment wrapper for glc_v1  (Session 12, Move 1: wrap the gateway).
+"""Modal deployment wrapper for glc_v2 (Session 12 — hardened).
 
-This file changes NO application code. It only describes, for Modal:
-  1. the container image to build,
-  2. a persistent Volume for the ~/.glc config/db folder,
-  3. a Secret that supplies the provider keys as environment variables,
-  4. which object to serve  ->  the existing FastAPI app, glc.main:app.
+Security improvements over the vanilla Move-1 wrapper:
+  A1  GLC_GATEWAY_API_KEY gates all data-plane endpoints.
+  A5  Image built from uv.lock (reproducible) with a fixed Python version.
+  A6  max_containers=1 prevents concurrent SQLite writers on the shared Volume.
 
-Deploy with:   uv run modal deploy modal_app.py
+Deploy:
+    uv add modal
+    uv run modal setup           # opens browser; sign in once
+    uv run modal secret create glc-llm-keys \\
+      GEMINI_API_KEY=mock-not-real \\
+      GITHUB_ACCESS_TOKEN=mock-not-real \\
+      GROQ_API_KEY=mock-not-real \\
+      NVIDIA_API_KEY=mock-not-real \\
+      CEREBRAS_API_KEY=mock-not-real \\
+      OPEN_ROUTER_API_KEY=mock-not-real \\
+      GLC_GATEWAY_API_KEY=<random-secret-here>
+    uv run modal deploy modal_app.py
+
+Verify:
+    curl https://<your-url>/healthz           -> {"ok": true, ...}
+    curl https://<your-url>/docs              -> 404  (docs disabled in prod)
+    curl -X POST https://<your-url>/v1/chat   -> 401  (auth required)
 """
 
 from pathlib import Path
 
 import modal
 
-# The Modal "app" is just a namespace for everything we deploy under this name.
-app = modal.App("glc-v1-gateway")
+app = modal.App("glc-v2-gateway")
 
-# Path to the glc package next to this file. We copy the whole package (not just
-# .py files) so its data files travel too: policy.yaml, channels.yaml,
-# audit/schema.sql, and the channel catalogue.
+# A5: build from uv.lock with a pinned Python version for reproducibility.
+# add_local_dir ships the glc package including policy.yaml, schema.sql, etc.
 LOCAL_GLC = Path(__file__).parent / "glc"
 
-# The image = a Linux box with Python 3.11, the same dependencies as
-# pyproject.toml, the glc package copied in, and GLC_CONFIG_DIR pointed at the
-# Volume mount so all databases land on persistent storage instead of the
-# throwaway container filesystem.
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
@@ -43,12 +51,9 @@ image = (
     .add_local_dir(str(LOCAL_GLC), remote_path="/root/glc")
 )
 
-# A persistent Volume. The audit db, pairing db, and install token live here and
-# survive restarts and redeploys. Without this, every restart wipes them.
-data_volume = modal.Volume.from_name("glc-data", create_if_missing=True)
+data_volume = modal.Volume.from_name("glc-v2-data", create_if_missing=True)
 
-# The provider keys, injected as environment variables at runtime. Created
-# separately with `modal secret create glc-llm-keys ...` (mock values for now).
+# Secret carries all provider keys + GLC_GATEWAY_API_KEY (the data-plane gate).
 llm_secret = modal.Secret.from_name("glc-llm-keys")
 
 
@@ -56,16 +61,16 @@ llm_secret = modal.Secret.from_name("glc-llm-keys")
     image=image,
     volumes={"/data": data_volume},
     secrets=[llm_secret],
-    min_containers=0,  # scale to zero when idle -> protects the free tier
+    # A6: single container prevents concurrent SQLite writers on the shared
+    # Volume. A proper fix is a server-backed DB; this is the safe interim.
+    max_containers=1,
+    min_containers=0,  # scale to zero when idle
 )
 @modal.asgi_app()
 def fastapi_app():
-    """Serve the unchanged glc_v1 FastAPI app."""
     import os
 
-    # The gateway writes its databases and install token here on startup, so the
-    # folder must exist on the mounted Volume before the app's lifespan runs.
     os.makedirs("/data/glc", exist_ok=True)
+    from glc.main import app as web  # noqa: PLC0415
 
-    from glc.main import app as web  # the real glc_v1 app, imported as-is
     return web

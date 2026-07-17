@@ -5,6 +5,7 @@ S11 surfaces (transcribe, speak, channels WS, control) sit alongside.
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import time
@@ -14,6 +15,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT.parent / ".env")  # repo .env, if present
@@ -70,10 +73,23 @@ async def lifespan(app: FastAPI):
     app.state.embedders, app.state.embed_order = E.build_embedders()
     app.state.started_at = time.time()
     app.state.registered_channels = []
+    if not os.getenv("GLC_GATEWAY_API_KEY"):
+        logger.warning(
+            "[glc] GLC_GATEWAY_API_KEY is not set — data-plane endpoints are open. "
+            "Set this variable to gate /v1/chat, /v1/vision, /v1/embed, etc."
+        )
     yield
 
 
-app = FastAPI(title="GLC v1 — Gateway for LLMs and Channels", lifespan=lifespan)
+_debug = os.getenv("GLC_DEBUG", "").lower() in ("1", "true", "yes")
+app = FastAPI(
+    title="GLC v1 — Gateway for LLMs and Channels",
+    lifespan=lifespan,
+    # A2: disable API explorer in production to prevent capability disclosure.
+    docs_url="/docs" if _debug else None,
+    redoc_url="/redoc" if _debug else None,
+    openapi_url="/openapi.json" if _debug else None,
+)
 
 app.include_router(chat_route.router)
 app.include_router(transcribe_route.router)

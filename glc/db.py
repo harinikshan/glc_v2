@@ -72,6 +72,18 @@ def init() -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_session_ts ON calls(session, ts DESC)")
 
 
+_VALID_STATUSES = frozenset({"ok", "error", "rate_limited", "timeout", "cancelled"})
+_TOKEN_MAX = 10_000_000  # 10 M tokens is implausibly large; reject anything bigger
+
+
+def _clamp_tokens(v) -> int:
+    """Leak 10: validate token counts — must be non-negative and bounded."""
+    n = int(v) if v is not None else 0
+    if n < 0 or n > _TOKEN_MAX:
+        raise ValueError(f"token count out of range: {n!r}")
+    return n
+
+
 def log_call(
     provider,
     model,
@@ -96,6 +108,16 @@ def log_call(
     session=None,
     retries=0,
 ) -> None:
+    # Leak 10: validate inputs before writing to the cost ledger.
+    input_tokens = _clamp_tokens(input_tokens)
+    output_tokens = _clamp_tokens(output_tokens)
+    cache_create_tokens = _clamp_tokens(cache_create_tokens)
+    cache_read_tokens = _clamp_tokens(cache_read_tokens)
+    if status not in _VALID_STATUSES:
+        status = "error"
+    latency_ms = max(0, int(latency_ms)) if latency_ms else 0
+    tool_calls = max(0, int(tool_calls)) if tool_calls else 0
+    retries = max(0, int(retries)) if retries else 0
     with conn() as c:
         c.execute(
             """INSERT INTO calls (ts, provider, model, input_tokens, output_tokens,

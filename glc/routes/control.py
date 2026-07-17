@@ -11,6 +11,8 @@ import os
 import signal
 import time
 
+import hmac
+
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
@@ -25,7 +27,7 @@ def _require_token(authorization: str | None) -> None:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing bearer token (Authorization: Bearer <install_token>)")
     presented = authorization.removeprefix("Bearer ").strip()
-    if presented != expected:
+    if not hmac.compare_digest(presented, expected):
         raise HTTPException(403, "install token mismatch")
 
 

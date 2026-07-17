@@ -11,6 +11,7 @@ Each append commits immediately so writes survive a hard kill.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -64,6 +65,17 @@ class AuditStore:
     no update or delete methods. Reads (for the replay viewer) live in
     query() which is read-only."""
 
+    def _last_hash(self, c: sqlite3.Connection) -> str:
+        """Return the prev_hash of the most-recent row, or a genesis sentinel."""
+        row = c.execute("SELECT prev_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return "GENESIS"
+        return row[0] or "GENESIS"
+
+    def _compute_hash(self, ts: float, channel: str, event_type: str, prev_hash: str) -> str:
+        payload = f"{ts}|{channel}|{event_type}|{prev_hash}"
+        return hashlib.sha256(payload.encode()).hexdigest()
+
     def append(
         self,
         *,
@@ -77,14 +89,17 @@ class AuditStore:
         params: Any = None,
         result: Any = None,
     ) -> int:
+        ts = time.time()
         with _conn() as c:
+            prev_hash = self._last_hash(c)
+            row_hash = self._compute_hash(ts, channel, event_type, prev_hash)
             cur = c.execute(
                 """INSERT INTO audit_log
                    (ts, session_id, channel, channel_user_id, trust_level,
-                    event_type, tool, policy_verdict, params_json, result_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    event_type, tool, policy_verdict, params_json, result_json, prev_hash)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    time.time(),
+                    ts,
                     session_id,
                     channel,
                     channel_user_id,
@@ -94,6 +109,7 @@ class AuditStore:
                     policy_verdict,
                     _jsonify(params),
                     _jsonify(result),
+                    row_hash,
                 ),
             )
             return int(cur.lastrowid or 0)

@@ -74,6 +74,7 @@ def run_whisper_cpp(audio: bytes, mime: str, use_vad: bool = False) -> tuple[str
             capture_output=True,
             text=True,
             check=True,
+            timeout=120,  # Leak 7: cap subprocess runtime to prevent DoS via long audio
         )
     finally:
         audio_path.unlink(missing_ok=True)
